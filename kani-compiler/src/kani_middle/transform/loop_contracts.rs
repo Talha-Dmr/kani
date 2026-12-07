@@ -17,6 +17,7 @@ use crate::rustc_public::CrateDef;
 use itertools::Itertools;
 use rustc_middle::ty::TyCtxt;
 use rustc_public::mir::mono::Instance;
+use rustc_public::mir::visit::{Location as MirLocation, MirVisitor};
 use rustc_public::mir::{
     AggregateKind, BasicBlock, BasicBlockIdx, Body, ConstOperand, Local, Operand, Place,
     ProjectionElem, Rvalue, Statement, StatementKind, SwitchTargets, Terminator, TerminatorKind,
@@ -1212,7 +1213,7 @@ impl LoopContractPass {
             }
         }
         self.move_storagelive_call_to_loophead(&mut new_body, &loop_head_map, found_local_list);
-        self.add_generated_loop_modifies(&new_body, tcx, &loop_positions);
+        self.add_generated_loop_modifies(&mut new_body, tcx, &loop_positions);
         (contain_loop_contracts, new_body.into())
     }
 
@@ -1372,7 +1373,7 @@ impl LoopContractPass {
     /// depend on the name of a local that MIR optimizations could remove.
     fn add_generated_loop_modifies(
         &mut self,
-        body: &MutableBody,
+        body: &mut MutableBody,
         tcx: TyCtxt,
         loop_positions: &[(usize, usize)],
     ) {
@@ -1404,9 +1405,17 @@ impl LoopContractPass {
             if let Some(locals) = self.generated_loop_locals.get(&loop_head) {
                 candidates.extend(locals.iter().copied());
             }
+            // Also include purely loop-local variables/temporaries (e.g. a temporary iterator
+            // like `.chars()` created and mutably borrowed inside the loop body). Kani declares
+            // all MIR locals at function entry, so CBMC does not treat address-taken loop-body
+            // locals as loop locals and rejects writes through `&mut tmp` unless `tmp` is in the
+            // explicit write set.
+            let loop_range = loop_head + 1..=*loop_latch;
+            let loop_only = Self::loop_only_locals(body, loop_range.clone());
+            candidates.extend(loop_only.iter().copied());
             // Only keep the locals that the loop writes to, e.g., not a `kaniiter` whose
             // initialization was moved to the head of an outer loop.
-            let written = Self::locals_written_in(body, loop_head + 1..=*loop_latch);
+            let written = Self::locals_written_in(body, loop_range);
             let mut generated: Vec<usize> = candidates
                 .into_iter()
                 .filter(|local| written.contains(local))
@@ -1420,6 +1429,24 @@ impl LoopContractPass {
                 .collect();
             generated.sort();
             generated.dedup();
+            // Ensure loop-only locals added to the write set are live at `new_latch` so CBMC's
+            // loop-head havoc does not see them as dead after their in-body `StorageDead`.
+            let latch_source_info = body.blocks()[new_latch].terminator.source_info.clone();
+            let live_stmts: Vec<Statement> = generated
+                .iter()
+                .copied()
+                .filter(|local| loop_only.contains(local))
+                .map(|local| Statement {
+                    kind: StatementKind::StorageLive(local),
+                    source_info: latch_source_info.clone(),
+                })
+                .collect();
+            if !live_stmts.is_empty() {
+                let mut source = SourceInstruction::Terminator { bb: new_latch };
+                for stmt in live_stmts {
+                    body.insert_stmt(stmt, &mut source, InsertPosition::Before);
+                }
+            }
             if !generated.is_empty() {
                 self.generated_loop_modifies.push((register_fn, generated));
             }
@@ -1450,6 +1477,70 @@ impl LoopContractPass {
         let name = fn_def.name();
         let loop_id = name.rsplit("::").next()?.strip_prefix("kani_register_loop_contract")?;
         Some((Instance::resolve(fn_def, &args).ok()?, loop_id.to_string()))
+    }
+
+    /// Locals that are neither function parameters nor the return place, are never accessed
+    /// (read, written, or borrowed) outside `loop_blocks` (ignoring `StorageLive`/`StorageDead`),
+    /// and have a mutable borrow or raw-pointer address taken inside `loop_blocks`.
+    ///
+    /// CBMC already treats non-address-taken loop-only locals as loop-local; only address-taken
+    /// ones (such as a temporary iterator `.chars()` passed as `&mut self` to `.next()`) need to
+    /// be added to an explicit `#[kani::loop_modifies]` clause.
+    fn loop_only_locals(
+        body: &MutableBody,
+        loop_blocks: std::ops::RangeInclusive<usize>,
+    ) -> HashSet<usize> {
+        struct LocalCollector {
+            locals: HashSet<usize>,
+            mut_borrowed: HashSet<usize>,
+        }
+        impl MirVisitor for LocalCollector {
+            fn visit_statement(&mut self, stmt: &Statement, location: MirLocation) {
+                if !matches!(
+                    stmt.kind,
+                    StatementKind::StorageLive(_) | StatementKind::StorageDead(_)
+                ) {
+                    self.super_statement(stmt, location);
+                }
+            }
+            fn visit_rvalue(&mut self, rvalue: &Rvalue, location: MirLocation) {
+                match rvalue {
+                    Rvalue::Ref(_, rustc_public::mir::BorrowKind::Mut { .. }, place)
+                    | Rvalue::AddressOf(rustc_public::mir::RawPtrKind::Mut, place)
+                        if !place.projection.iter().any(|p| matches!(p, ProjectionElem::Deref)) =>
+                    {
+                        self.mut_borrowed.insert(place.local);
+                    }
+                    _ => {}
+                }
+                self.super_rvalue(rvalue, location);
+            }
+            fn visit_place(
+                &mut self,
+                place: &Place,
+                _ptx: rustc_public::mir::visit::PlaceContext,
+                location: MirLocation,
+            ) {
+                self.locals.insert(place.local);
+                self.super_place(place, _ptx, location);
+            }
+        }
+
+        let mut used_outside =
+            LocalCollector { locals: HashSet::new(), mut_borrowed: HashSet::new() };
+        let mut used_inside =
+            LocalCollector { locals: HashSet::new(), mut_borrowed: HashSet::new() };
+        for (bb_idx, bb) in body.blocks().iter().enumerate() {
+            let collector =
+                if loop_blocks.contains(&bb_idx) { &mut used_inside } else { &mut used_outside };
+            collector.visit_basic_block(bb);
+        }
+        let arg_count = body.arg_count();
+        used_inside
+            .mut_borrowed
+            .into_iter()
+            .filter(|&local| local > arg_count && !used_outside.locals.contains(&local))
+            .collect()
     }
 
     /// The locals that are assigned (as the root of the assigned place, or as the destination
