@@ -52,7 +52,7 @@ macro_rules! generate_iter {
     () => {
         use core::iter::StepBy;
         use core_path::cmp::min;
-        use core_path::iter::{Chain, Enumerate, Map, Rev, Take, Zip};
+        use core_path::iter::{Chain, Enumerate, Map, Once, Rev, Take, Zip};
         use core_path::mem as stdmem;
         use core_path::ops::Range;
         use core_path::slice::Iter;
@@ -212,19 +212,19 @@ macro_rules! generate_iter {
             }
         }
 
-        pub struct KaniChainIter<I: KaniIter> {
-            pub iter1: I,
-            pub iter2: I,
+        pub struct KaniChainIter<I1: KaniIter, I2: KaniIter> {
+            pub iter1: I1,
+            pub iter2: I2,
         }
 
-        impl<I: KaniIter> KaniChainIter<I> {
-            pub fn new(iter1: I, iter2: I) -> Self {
+        impl<I1: KaniIter, I2: KaniIter> KaniChainIter<I1, I2> {
+            pub fn new(iter1: I1, iter2: I2) -> Self {
                 KaniChainIter { iter1, iter2 }
             }
         }
 
-        impl<I: KaniIter> KaniIter for KaniChainIter<I> {
-            type Item = I::Item;
+        impl<I1: KaniIter, I2: KaniIter<Item = I1::Item>> KaniIter for KaniChainIter<I1, I2> {
+            type Item = I1::Item;
             fn nth(&self, i: usize) -> Self::Item {
                 if i < self.iter1.len() {
                     self.iter1.nth(i)
@@ -240,6 +240,39 @@ macro_rules! generate_iter {
             }
             fn len(&self) -> usize {
                 self.iter1.len() + self.iter2.len()
+            }
+        }
+
+        pub struct KaniOnceIter<T> {
+            pub item: Option<T>,
+        }
+
+        impl<T> KaniOnceIter<T> {
+            pub fn new(item: Option<T>) -> Self {
+                KaniOnceIter { item }
+            }
+        }
+
+        impl<T: Clone> KaniIter for KaniOnceIter<T> {
+            type Item = T;
+            fn nth(&self, _i: usize) -> Self::Item {
+                self.item.clone().unwrap()
+            }
+            fn first(&self) -> Self::Item {
+                self.item.clone().unwrap()
+            }
+            fn assumption(&self) -> bool {
+                true
+            }
+            fn len(&self) -> usize {
+                self.item.is_some() as usize
+            }
+        }
+
+        impl<T: Clone> KaniIntoIter for Once<T> {
+            type Iter = KaniOnceIter<T>;
+            fn kani_into_iter(mut self) -> Self::Iter {
+                KaniOnceIter::new(self.next())
             }
         }
 
@@ -461,14 +494,19 @@ macro_rules! generate_iter {
             }
         }
 
-        impl<I: KaniIntoIter + Clone> KaniIntoIter for Chain<I, I> {
-            type Iter = KaniChainIter<I::Iter>;
+        impl<A, B> KaniIntoIter for Chain<A, B>
+        where
+            A: KaniIntoIter + Clone,
+            B: KaniIntoIter + Clone,
+            B::Iter: KaniIter<Item = <A::Iter as KaniIter>::Item>,
+        {
+            type Iter = KaniChainIter<A::Iter, B::Iter>;
             fn kani_into_iter(self) -> Self::Iter {
-                struct ChainLayout<I> {
-                    a: Option<I>,
-                    b: Option<I>,
+                struct ChainLayout<A, B> {
+                    a: Option<A>,
+                    b: Option<B>,
                 }
-                let ptr = &self as *const Chain<I, I> as *const ChainLayout<I>;
+                let ptr = &self as *const Chain<A, B> as *const ChainLayout<A, B>;
                 let iter1 = unsafe { (*ptr).a.clone().unwrap().kani_into_iter() };
                 let iter2 = unsafe { (*ptr).b.clone().unwrap().kani_into_iter() };
                 KaniChainIter::new(iter1, iter2)
